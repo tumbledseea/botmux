@@ -4262,12 +4262,41 @@ export function closeSession(
   }
 }
 
+function clearQueuedActivation(next: Session): void {
+  next.queuedActivationPending = undefined;
+  next.queuedActivationToken = undefined;
+  next.queuedActivationInput = undefined;
+  next.queuedActivationRawInput = undefined;
+  next.queuedActivationRawTurnId = undefined;
+  next.queuedActivationTurnId = undefined;
+  next.queuedActivationDispatchAttempt = undefined;
+  next.queuedActivationResume = undefined;
+  next.queuedActivationLocalRejection = undefined;
+  next.queuedActivationTail = undefined;
+  next.queuedActivationTailNextOrder = undefined;
+}
+
+/** Re-closing a legacy orphan may be a no-op. Never clear a reactivated row. */
+export function discardClosedSessionActivation(sessionId: string): void {
+  loadForWrite();
+  const store = ownStore!;
+  const cleared = runOwnedWriteTransaction(store, false, () => {
+    const hit = store.selectRow.get(sessionId) as { row: string } | undefined;
+    if (!hit) return false;
+    const row = parseSessionRow(hit.row);
+    if (row.status !== 'closed' || (!row.queuedActivationPending && !row.queuedActivationTail?.length)) return false;
+    clearQueuedActivation(row);
+    persistRow(row);
+    return true;
+  });
+  const cached = sessions.get(sessionId);
+  if (cleared && cached?.status === 'closed') clearQueuedActivation(cached);
+}
+
 /**
  * Reactivate one explicitly closed row and discard every queued/setup owner in
- * the same durable write.  The close path has cleared these fields
- * since 2026-07, but older closed rows can still contain prepared input.  A
- * generic resume is an explicit new lifecycle and must never revive that
- * abandoned FIFO.
+ * the same durable write. Closed rows can still contain prepared input. A
+ * generic resume starts a new lifecycle and must never revive that FIFO.
  *
  * `previewTarget` is cleared here for the same reason: closeSession() now drops
  * it, but rows closed by an older build still carry one on disk, and resume
@@ -4307,17 +4336,7 @@ export function reactivateClosedSession(
   next.queuedCodexAppText = undefined;
   next.queuedCodexAppMessageContext = undefined;
   next.queuedAttachmentRefusals = undefined;
-  next.queuedActivationPending = undefined;
-  next.queuedActivationToken = undefined;
-  next.queuedActivationInput = undefined;
-  next.queuedActivationRawInput = undefined;
-  next.queuedActivationRawTurnId = undefined;
-  next.queuedActivationTurnId = undefined;
-  next.queuedActivationDispatchAttempt = undefined;
-  next.queuedActivationResume = undefined;
-  next.queuedActivationLocalRejection = undefined;
-  next.queuedActivationTail = undefined;
-  next.queuedActivationTailNextOrder = undefined;
+  clearQueuedActivation(next);
   next.principalLaneQueuedTurns = undefined;
   next.pendingRepoSetup = undefined;
   next.previewTarget = undefined;

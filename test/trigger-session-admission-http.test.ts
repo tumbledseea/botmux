@@ -14,6 +14,7 @@ import * as workerPool from '../src/core/worker-pool.js';
 import * as idleSweeper from '../src/core/idle-worker-sweeper.js';
 import { __testOnly_resetBytedcliWorkerRetirement } from '../src/core/bytedcli-worker-retirement.js';
 import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
+import { restoreActiveSessions } from '../src/core/session-manager.js';
 import * as sessionStore from '../src/services/session-store.js';
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import * as idempotencyStore from '../src/services/idempotency-store.js';
@@ -719,6 +720,96 @@ it('boot reconcile preserves a virtual session used by a later or sibling turn a
   expect(sessionStore.getOwnedSession(sessionId)?.status).toBe('active');
   expect(await poll(sessionId, triggerA)).toMatchObject({ status: 200, body: { state: 'failed', errorCode: 'no_output' } });
   expect(await poll(sessionId, triggerB)).toMatchObject({ status: 200, body: { state: 'completed', output: { content: 'LATER_OK' } } });
+});
+
+it.each(['tail', 'promoted head', 'failed head', 'cancelled', 'closed', 'closed with sibling'] as const)(
+  'boot reconcile handles a durable non-async follower after a keyed opening (%s)', async stage => {
+    const { registry, post } = await startFixture();
+    workerPool.__testOnly_setWorkerSpawner(() => fakeWorker());
+    vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValue(memoryAvailable(8192));
+    const opening = await post('boot-activation');
+    const { sessionId } = opening.body.target;
+    const { triggerId } = opening.body;
+    const ds = workerPool.findActiveBySessionId(sessionId)!;
+    const admit = (turnId: string) => expect(workerPool.admitQueuedActivationTail(ds, {
+      turnId, userPrompt: turnId, cliInput: { content: turnId },
+    })).toBeDefined();
+    if (stage === 'failed head') admit(triggerId);
+    admit('om_follower');
+    if (stage === 'promoted head' || stage === 'failed head' || stage === 'closed with sibling') {
+      expect(workerPool.promoteQueuedActivationTail(ds, { send: false })).toBe(true);
+    }
+    if (stage === 'cancelled') {
+      ds.session.cancelledActivationTurnIds = ['om_follower'];
+      sessionStore.updateSession(ds.session);
+    }
+    if (stage === 'closed with sibling') {
+      admit('om_second');
+      asyncTriggerStore.recordCompleted(sessionId, 'trg_sibling', 'done', Date.now(), app);
+    }
+    if (stage === 'closed' || stage === 'closed with sibling') sessionStore.closeSession(sessionId);
+
+    registry.clear();
+    sessionStore.init(app);
+    // The first boot settles the opening. The next sees its durable failure.
+    const quarantined = await reconcileIdempotencyLeasesOnBoot(app, 'restart');
+    sessionStore.init(app);
+    expect(await reconcileIdempotencyLeasesOnBoot(app, 'restart-again')).toEqual(quarantined);
+    expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result).toMatchObject({
+      status: 'failed', reason: 'dispatch_unknown',
+    });
+
+    sessionStore.init(app);
+    const started: Array<string | undefined> = [];
+    const spawn = vi.fn(() => Object.assign(fakeWorker(), {
+      send(message: { type: string; turnId?: string }, done?: (error: Error | null) => void) {
+        if (message.type === 'init') started.push(message.turnId);
+        done?.(null);
+        return true;
+      },
+    }));
+    workerPool.__testOnly_setWorkerSpawner(spawn);
+    await restoreActiveSessions(registry, quarantined);
+    const row = sessionStore.getOwnedSession(sessionId)!;
+    expect(row.queuedActivationTail).toBeUndefined();
+    if (stage === 'closed' || stage === 'closed with sibling' || stage === 'cancelled') {
+      expect(row.status).toBe('closed');
+      expect(row.queuedActivationPending).toBeFalsy();
+      expect(spawn).not.toHaveBeenCalled();
+    } else {
+      expect(quarantined.has(sessionId)).toBe(false);
+      expect(row.status).toBe('active');
+      expect(spawn).toHaveBeenCalledOnce();
+      expect(started).toEqual(['om_follower']);
+    }
+  },
+);
+
+it('keeps a reserved lease discoverable until the closed activation queue is durably cleared', async () => {
+  await startFixture();
+  const session = sessionStore.createSession('http_async_old', 'http_async_old', 'old');
+  const { sessionId } = session;
+  idempotencyStore.claim({ ownerLarkAppId: app, sessionId, triggerId: 'trg_old', requestHash: 'old',
+    ownerBootId: 'old', key: 'reserved-opening', now: Date.now() });
+  session.queuedActivationTail = [{
+    id: 'one', order: 1, turnId: 'om_old', userPrompt: 'old', cliInput: { content: 'old' },
+  }];
+  sessionStore.updateSession(session);
+  sessionStore.closeSession(sessionId);
+
+  sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('cleanup write failed'); });
+  try {
+    await expect(reconcileIdempotencyLeasesOnBoot(app, 'restart')).rejects.toThrow(/cleanup write failed/);
+  } finally {
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+  }
+  sessionStore.init(app);
+  expect(idempotencyStore.lookup(app, 'reserved-opening')?.state).toBe('reserved');
+  expect(sessionStore.getOwnedSession(sessionId)?.queuedActivationTail).toHaveLength(1);
+  await reconcileIdempotencyLeasesOnBoot(app, 'retry');
+  sessionStore.init(app);
+  expect(idempotencyStore.lookup(app, 'reserved-opening')).toBeUndefined();
+  expect(sessionStore.getOwnedSession(sessionId)?.queuedActivationTail).toBeUndefined();
 });
 
 it('boot reconcile quarantines a failed fresh session when the only sibling turn lease is an old-boot reserved that the sweep removes', async () => {

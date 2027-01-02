@@ -55,6 +55,7 @@ import { noteIdleAutoCompactTurnStarted } from './idle-auto-compact.js';
 import { noteTriggerForkTurnStarted, observeForkAdmission } from './refork-turn-start.js';
 import { hasOnlyInFlightOpeningAdmission, releaseFailedOpeningOnInput, trackOpeningRoute, type FailedOpeningRelease } from './opening-route.js';
 import { isTerminalMissingWorkingDirError } from './working-dir-recovery.js';
+import { hasRecoverableActivationHead } from './deferred-schedule-settlement.js';
 import { excludedTurnActivityAt } from './turn-outcome.js';
 import {
   closeSessionForBackgroundCleanup,
@@ -644,8 +645,8 @@ export function resolveIdempotencyHit(
  *     best-effort close the orphan. NEVER re-dispatched.
  *   - reserved (provably pre-dispatch) → CAS-remove the lease + best-effort close
  *     the never-dispatched session, so a same-key retry starts fresh.
- * Returns the set of sessionIds terminalized/closed here so the caller can
- * quarantine them from re-attach in restoreActiveSessions.
+ * A durable follower keeps an active session available for normal restore.
+ * Returns the orphan sessionIds to exclude from restoreActiveSessions.
  */
 export async function reconcileIdempotencyLeasesOnBoot(
   ownerLarkAppId: string,
@@ -745,9 +746,39 @@ export async function reconcileIdempotencyLeasesOnBoot(
   for (const entry of leases) {
     if (entry.record.kind === 'turn') await settleTurnLease(entry);
   }
-  const sessionUsedByAnotherOwnedTurn = (sessionId: string, freshTriggerId: string): boolean =>
-    protectedTurnSessions.has(sessionId)
-    || asyncTriggerStore.hasOtherOwnedTrigger(sessionId, freshTriggerId, ownerLarkAppId);
+  const quarantineFreshOrphan = async ({ sessionId, triggerId }: idempotencyStore.IdempotencyRecord) => {
+    const shared = protectedTurnSessions.has(sessionId)
+      || asyncTriggerStore.hasOtherOwnedTrigger(sessionId, triggerId, ownerLarkAppId);
+    const session = sessionStore.getOwnedSession(sessionId);
+    const hasActivation = session?.queuedActivationPending || session?.queuedActivationTail?.length;
+    // A non-async follower has neither a turn lease nor an async receipt.
+    // Its FIFO entry or promoted head owns the route until restore takes over.
+    if (hasActivation && session?.status === 'active') {
+      const head = hasRecoverableActivationHead(session) ? session.queuedActivationTurnId : undefined;
+      const tail = session.queuedActivationTail ?? [];
+      const cancelled = new Set(session.cancelledActivationTurnIds);
+      if (shared || (head && head !== triggerId)
+        || tail.some(entry => entry.turnId !== triggerId && !cancelled.has(entry.turnId))) {
+        // If the failed opening is still journaled alongside a follower, fence
+        // that exact turn before restore can replay it or promote it again.
+        if (!cancelled.has(triggerId) && (head === triggerId || tail.some(entry => entry.turnId === triggerId))) {
+          sessionStore.mutateOwnedSessionsAtomically([sessionId], rows => {
+            const row = rows.get(sessionId)!;
+            if (row.status === 'active' && !row.cancelledActivationTurnIds?.includes(triggerId)) {
+              (row.cancelledActivationTurnIds ??= []).push(triggerId);
+            }
+          });
+        }
+        return;
+      }
+    }
+
+    if (!shared) {
+      quarantined.add(sessionId);
+      if (getSession(sessionId)) await closeSessionForBackgroundCleanup(sessionId, 'trigger-session cleanup');
+    }
+    if (hasActivation) sessionStore.discardClosedSessionActivation(sessionId);
+  };
 
   // Phase 2 — reconcile FRESH (non-turn) leases with all turn outcomes settled.
   for (const { file, record } of leases) {
@@ -775,21 +806,16 @@ export async function reconcileIdempotencyLeasesOnBoot(
         // subsequently used the virtual session, so do not retire it at boot.
         if (asyncRec?.result.reason === 'turn_terminal'
           && asyncRec.result.terminalErrorCode === HOST_MEMORY_ADMISSION_REJECTED) continue;
-        if (sessionUsedByAnotherOwnedTurn(record.sessionId, record.triggerId)) continue;
         // Already durable-failed, but a PREVIOUS boot may have crashed after
-        // writing failed and before closing → always re-quarantine and re-attempt
-        // close, so restore never re-attaches a session the caller already saw failed.
-        quarantined.add(record.sessionId);
-        if (getSession(record.sessionId)) await closeSessionForBackgroundCleanup(record.sessionId, 'trigger-session cleanup');
+        // writing failed and before closing. Retry cleanup only for an orphan.
+        await quarantineFreshOrphan(record);
         continue;
       }
       if (record.state === 'attempting') {
         // Write the authoritative terminal FIRST (throws on I/O failure), THEN
         // quarantine + close only if no other owned turn used this session.
         if (await terminalizeAttempting(record)) continue;
-        if (sessionUsedByAnotherOwnedTurn(record.sessionId, record.triggerId)) continue;
-        quarantined.add(record.sessionId);
-        if (getSession(record.sessionId)) await closeSessionForBackgroundCleanup(record.sessionId, 'trigger-session cleanup');
+        await quarantineFreshOrphan(record);
         continue;
       }
       // reserved: provably never dispatched → CAS-remove by path (only if the
@@ -820,6 +846,12 @@ export async function reconcileIdempotencyLeasesOnBoot(
       //        cannot prove convergence → fail-closed.
       //      · anything else unprovable → fail-closed (throw).
       //    (corrupt / EIO inside the CAS THROWS — caught below → fail-closed.)
+      // A reserved lease can be the last reference to an already closed
+      // orphan. Keep it for the next boot if discarding the old FIFO fails.
+      const reserved = sessionStore.getOwnedSession(record.sessionId);
+      if (reserved?.status === 'closed' && (reserved.queuedActivationPending || reserved.queuedActivationTail?.length)) {
+        sessionStore.discardClosedSessionActivation(record.sessionId);
+      }
       const rm = idempotencyStore.compareAndRemoveByPath(file, record);
       if (rm.kind === 'changed') {
         const cur = rm.current;
@@ -830,8 +862,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
           if (cur.ownerBootId === currentBootId) continue;
           if (cur.state === 'attempting') {
             if (await terminalizeAttempting(cur)) continue;
-            quarantined.add(cur.sessionId);
-            if (getSession(cur.sessionId)) await closeSessionForBackgroundCleanup(cur.sessionId, 'trigger-session cleanup');
+            await quarantineFreshOrphan(cur);
             continue;
           }
           throw new Error(`reserved lease advanced to an unexpected state under reconcile CAS (rev ${cur.revision} state ${cur.state} boot ${cur.ownerBootId}); cannot prove convergence`);
@@ -841,16 +872,14 @@ export async function reconcileIdempotencyLeasesOnBoot(
         // durable failed is owed — just quarantine + close so restore can't revive
         // an empty session).
         logger.warn(`[idempotency] reconcile: reserved snapshot for ${record.sessionId} was replaced by a different winner (session=${cur.sessionId} boot=${cur.ownerBootId} state=${cur.state}); converging our orphan + classifying the winner on the spot`);
-        quarantined.add(record.sessionId);
-        if (getSession(record.sessionId)) await closeSessionForBackgroundCleanup(record.sessionId, 'trigger-session cleanup');
+        await quarantineFreshOrphan(record);
         // Then classify the WINNER on the spot — it will never be re-scanned.
         if (cur.ownerBootId === currentBootId) continue; // in flight this boot → leave it
         const liveWinner = !!getSession(cur.sessionId); // session row present → may be restored/live
         if (cur.state === 'attempting') {
           // Old-boot crossed fence with no live owner → durable failed + quarantine.
           if (await terminalizeAttempting(cur)) continue;
-          quarantined.add(cur.sessionId);
-          if (getSession(cur.sessionId)) await closeSessionForBackgroundCleanup(cur.sessionId, 'trigger-session cleanup');
+          await quarantineFreshOrphan(cur);
           continue;
         }
         // Old-boot reserved winner: provably pre-dispatch → fenced remove against
@@ -863,12 +892,10 @@ export async function reconcileIdempotencyLeasesOnBoot(
         if (winnerRm.kind === 'changed') {
           throw new Error(`different-identity winner ${cur.sessionId} changed again under reconcile CAS (rev ${winnerRm.current.revision} state ${winnerRm.current.state}); cannot prove convergence`);
         }
-        quarantined.add(cur.sessionId);
-        if (getSession(cur.sessionId)) await closeSessionForBackgroundCleanup(cur.sessionId, 'trigger-session cleanup');
+        await quarantineFreshOrphan(cur);
         continue;
       }
-      quarantined.add(record.sessionId);
-      if (getSession(record.sessionId)) await closeSessionForBackgroundCleanup(record.sessionId, 'trigger-session cleanup');
+      await quarantineFreshOrphan(record);
     } catch (err) {
       // This lease could not be converged (strict-failed write threw, CAS-remove
       // threw on EIO/corruption, changed-under-us, or close threw). Do NOT
